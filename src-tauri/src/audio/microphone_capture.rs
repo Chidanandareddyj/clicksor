@@ -26,6 +26,7 @@ pub fn start_microphone_capture(app_handle: AppHandle) -> Result<(), String> {
     let mut session_lock = mic_session_lock().lock();
 
     if session_lock.is_some() {
+        log::debug!("start_microphone_capture called while already running");
         return Ok(());
     }
 
@@ -47,6 +48,7 @@ pub fn start_microphone_capture(app_handle: AppHandle) -> Result<(), String> {
         join_handle: Some(join_handle),
     });
 
+    log::info!("Microphone capture started");
     Ok(())
 }
 
@@ -57,6 +59,7 @@ pub fn stop_microphone_capture() -> Result<(), String> {
     };
 
     if let Some(mut session) = session {
+        log::info!("Stopping microphone capture");
         session.stop_signal.store(true, Ordering::SeqCst);
         if let Some(handle) = session.join_handle.take() {
             let _ = handle.join();
@@ -94,11 +97,19 @@ fn run_microphone_thread(
         sample_tx,
     )?;
 
+    let device_name = device.name().unwrap_or_else(|_| "unknown-device".to_string());
+    log::info!(
+        "Mic device selected: {device_name}, sample_rate={}, channels={}, sample_format={sample_format:?}",
+        device_sample_rate,
+        device_channel_count
+    );
+
     stream
         .play()
         .map_err(|error| format!("failed to start mic stream: {error}"))?;
 
     let mut accumulated_target_samples: Vec<f32> = Vec::with_capacity(CHUNK_SAMPLES * 4);
+    let mut emitted_chunk_count: u64 = 0;
 
     while !stop_signal.load(Ordering::SeqCst) {
         let received = match sample_rx.recv_timeout(Duration::from_millis(50)) {
@@ -123,9 +134,18 @@ fn run_microphone_thread(
 
             let _ = app_handle.emit("audio://chunk", pcm_base64);
             let _ = app_handle.emit("audio://power", power_level);
+            emitted_chunk_count += 1;
+
+            if emitted_chunk_count % 25 == 0 {
+                log::debug!(
+                    "Mic chunks emitted: {emitted_chunk_count}, last_power_level={:.3}",
+                    power_level
+                );
+            }
         }
     }
 
+    log::info!("Microphone capture loop exiting");
     drop(stream);
     Ok(())
 }
@@ -138,7 +158,7 @@ fn build_input_stream(
     sample_tx: mpsc::Sender<Vec<f32>>,
 ) -> Result<cpal::Stream, String> {
     let error_callback = move |error: cpal::StreamError| {
-        eprintln!("[mic] stream error: {error}");
+        log::error!("[mic] stream error: {error}");
     };
 
     let make_mono = move |interleaved: &[f32]| -> Vec<f32> {

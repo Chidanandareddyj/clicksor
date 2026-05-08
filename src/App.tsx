@@ -26,6 +26,8 @@ const initialSnapshot: CompanionSnapshot = {
   selectedModel: "openai/gpt-4o",
   pointTarget: null,
   lastError: null,
+  diagnosticsEnabled: false,
+  diagnosticTimeline: [],
 };
 
 function App() {
@@ -102,8 +104,23 @@ function CompanionPanel({
       setAudioPowerLevel: (currentAudioPowerLevel: number) => updateSnapshot({ currentAudioPowerLevel }),
       setPointTarget: (pointTarget: PointTarget | null) => updateSnapshot({ pointTarget }),
       setError: (lastError: string | null) => updateSnapshot({ lastError }),
+      trace: (marker: string) =>
+        setSnapshot((currentSnapshot) => {
+          const diagnosticsEnabled = currentSnapshot.diagnosticsEnabled ?? false;
+          if (!diagnosticsEnabled) {
+            return currentSnapshot;
+          }
+
+          const timestamp = new Date().toLocaleTimeString();
+          const previousTimeline = currentSnapshot.diagnosticTimeline ?? [];
+          const diagnosticTimeline = [...previousTimeline, `${timestamp} ${marker}`].slice(-40);
+          const nextSnapshot = { ...currentSnapshot, diagnosticTimeline };
+          snapshotRef.current = nextSnapshot;
+          void emit("clicky://ui-snapshot", nextSnapshot);
+          return nextSnapshot;
+        }),
     }),
-    [updateSnapshot],
+    [setSnapshot, updateSnapshot],
   );
 
   const startPushToTalk = useCallback(async () => {
@@ -139,9 +156,10 @@ function CompanionPanel({
   }, [callbacks, updateSnapshot, workerBaseUrl]);
 
   useEffect(() => {
-    const shortcutPromise = listen<{ state: "pressed" | "released" }>(
+    const shortcutPromise = listen<{ state: "pressed" | "released"; source: string }>(
       "shortcut://push-to-talk",
       (event) => {
+        callbacks.trace(`shortcut_${event.payload.state}_${event.payload.source}`);
         if (event.payload.state === "pressed") {
           void startPushToTalk();
         } else {
@@ -199,7 +217,7 @@ function CompanionPanel({
         />
         <div>
           <p className="status-label">{statusCopy(snapshot.voiceState)}</p>
-          <p className="status-help">Hold Ctrl + Alt anywhere to talk.</p>
+          <p className="status-help">Hold Ctrl + Alt or Ctrl + Alt + Space to talk.</p>
         </div>
       </section>
 
@@ -226,6 +244,32 @@ function CompanionPanel({
         <span>Model</span>
         <strong>{snapshot.selectedModel}</strong>
       </section>
+
+      <section className="model-row" style={{ marginTop: 8 }}>
+        <span>Diagnostics</span>
+        <button
+          className="icon-button"
+          type="button"
+          onClick={() =>
+            updateSnapshot({
+              diagnosticsEnabled: !(snapshot.diagnosticsEnabled ?? false),
+              diagnosticTimeline: snapshot.diagnosticsEnabled ? [] : snapshot.diagnosticTimeline ?? [],
+            })
+          }
+          title="Toggle diagnostics timeline"
+        >
+          {snapshot.diagnosticsEnabled ? "on" : "off"}
+        </button>
+      </section>
+
+      {snapshot.diagnosticsEnabled && (snapshot.diagnosticTimeline?.length ?? 0) > 0 ? (
+        <section className="transcript">
+          <span>Diagnostics timeline</span>
+          <p style={{ whiteSpace: "pre-wrap", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}>
+            {snapshot.diagnosticTimeline?.join("\n")}
+          </p>
+        </section>
+      ) : null}
 
       {snapshot.lastTranscript ? (
         <section className="transcript">
@@ -275,8 +319,12 @@ function CursorOverlay({ snapshot }: { snapshot: CompanionSnapshot }) {
 
 function statusTitle(voiceState: VoiceState) {
   switch (voiceState) {
+    case "starting":
+      return "Starting";
     case "listening":
       return "Listening";
+    case "finalizing":
+      return "Finalizing";
     case "processing":
       return "Thinking";
     case "responding":
@@ -288,8 +336,12 @@ function statusTitle(voiceState: VoiceState) {
 
 function statusCopy(voiceState: VoiceState) {
   switch (voiceState) {
+    case "starting":
+      return "Initializing microphone and STT.";
     case "listening":
       return "I am listening.";
+    case "finalizing":
+      return "Finalizing your transcript.";
     case "processing":
       return "Reading your screen.";
     case "responding":
