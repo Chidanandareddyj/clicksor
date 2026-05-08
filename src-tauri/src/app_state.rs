@@ -88,6 +88,7 @@ impl SharedCompanionState {
         self.snapshot()
     }
 
+    #[allow(dead_code)]
     pub fn set_last_transcript(&self, transcript: Option<String>) -> CompanionSnapshot {
         let mut inner = self.inner.lock().expect("companion state poisoned");
         inner.last_transcript = transcript;

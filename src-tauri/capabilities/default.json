@@ -5,6 +5,9 @@
   "windows": ["panel", "overlay"],
   "permissions": [
     "core:default",
+    "core:event:default",
+    "core:webview:default",
+    "core:window:default",
     "opener:default",
     "global-shortcut:default"
   ]

@@ -17,7 +17,11 @@ impl CompanionManager {
         state: &SharedCompanionState,
         app_handle: &AppHandle,
     ) -> Result<CompanionSnapshot, String> {
-        overlay_window::set_overlay_visibility(app_handle, true)?;
+        let snapshot_for_overlay = state.snapshot();
+        if snapshot_for_overlay.is_clicky_cursor_enabled {
+            overlay_window::set_overlay_visibility(app_handle, true)?;
+        }
+
         let snapshot = state.set_voice_state(CompanionVoiceState::Listening);
         app_handle
             .emit("companion://snapshot", &snapshot)
@@ -29,8 +33,6 @@ impl CompanionManager {
         state: &SharedCompanionState,
         app_handle: &AppHandle,
     ) -> Result<CompanionSnapshot, String> {
-        let transcript = "voice pipeline stub: Deepgram STT wiring comes next".to_string();
-        state.set_last_transcript(Some(transcript));
         let snapshot = state.set_voice_state(CompanionVoiceState::Processing);
         app_handle
             .emit("companion://snapshot", &snapshot)

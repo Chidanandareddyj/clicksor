@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
-import { register, unregister } from "@tauri-apps/plugin-global-shortcut";
 import {
   CompanionSnapshot,
   PointTarget,
@@ -37,9 +36,11 @@ function App() {
   }, []);
 
   useEffect(() => {
-    invoke<CompanionSnapshot>("get_companion_snapshot").then((rustSnapshot) => {
-      setSnapshot((currentSnapshot) => ({ ...currentSnapshot, ...rustSnapshot }));
-    });
+    invoke<CompanionSnapshot>("get_companion_snapshot")
+      .then((rustSnapshot) => {
+        setSnapshot((currentSnapshot) => ({ ...currentSnapshot, ...rustSnapshot }));
+      })
+      .catch(() => undefined);
 
     const unsubscribeRustPromise = listen<CompanionSnapshot>(
       "companion://snapshot",
@@ -111,7 +112,7 @@ function CompanionPanel({
     }
 
     isRecordingRef.current = true;
-    stopCurrentAudio();
+    await stopCurrentAudio();
 
     try {
       await invoke<CompanionSnapshot>("start_push_to_talk");
@@ -138,20 +139,6 @@ function CompanionPanel({
   }, [callbacks, updateSnapshot, workerBaseUrl]);
 
   useEffect(() => {
-    void register("Control+Alt+Space", (event) => {
-      if (event.state === "Pressed") {
-        void startPushToTalk();
-      } else {
-        void stopPushToTalk();
-      }
-    }).catch((error) => updateSnapshot({ lastError: `Global shortcut failed: ${String(error)}` }));
-
-    return () => {
-      void unregister("Control+Alt+Space");
-    };
-  }, [startPushToTalk, stopPushToTalk, updateSnapshot]);
-
-  useEffect(() => {
     const shortcutPromise = listen<{ state: "pressed" | "released" }>(
       "shortcut://push-to-talk",
       (event) => {
@@ -165,41 +152,26 @@ function CompanionPanel({
     const errorPromise = listen<string>("shortcut://error", (event) => {
       updateSnapshot({ lastError: event.payload });
     });
+    const audioErrorPromise = listen<string>("audio://error", (event) => {
+      updateSnapshot({ lastError: event.payload });
+    });
 
     return () => {
       shortcutPromise.then((unsubscribe) => unsubscribe());
       errorPromise.then((unsubscribe) => unsubscribe());
+      audioErrorPromise.then((unsubscribe) => unsubscribe());
     };
   }, [startPushToTalk, stopPushToTalk, updateSnapshot]);
 
-  useEffect(() => {
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.ctrlKey && event.altKey && !event.repeat) {
-        void startPushToTalk();
-      }
-    }
-
-    function handleKeyUp(event: KeyboardEvent) {
-      if (!event.ctrlKey || !event.altKey) {
-        void stopPushToTalk();
-      }
-    }
-
-    window.addEventListener("keydown", handleKeyDown);
-    window.addEventListener("keyup", handleKeyUp);
-
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("keyup", handleKeyUp);
-    };
-  }, [startPushToTalk, stopPushToTalk]);
-
   async function toggleCursor() {
-    const nextSnapshot = await invoke<CompanionSnapshot>(
-      "set_clicky_cursor_enabled",
-      { enabled: !snapshot.isClickyCursorEnabled },
-    );
-    updateSnapshot(nextSnapshot);
+    try {
+      const nextSnapshot = await invoke<CompanionSnapshot>("set_clicky_cursor_enabled", {
+        enabled: !snapshot.isClickyCursorEnabled,
+      });
+      updateSnapshot(nextSnapshot);
+    } catch (error) {
+      updateSnapshot({ lastError: `Toggle cursor failed: ${String(error)}` });
+    }
   }
 
   function saveWorkerBaseUrl(nextWorkerBaseUrl: string) {
@@ -227,7 +199,7 @@ function CompanionPanel({
         />
         <div>
           <p className="status-label">{statusCopy(snapshot.voiceState)}</p>
-          <p className="status-help">Hold Ctrl + Alt in the panel, or Ctrl + Alt + Space globally.</p>
+          <p className="status-help">Hold Ctrl + Alt anywhere to talk.</p>
         </div>
       </section>
 
@@ -248,11 +220,6 @@ function CompanionPanel({
           onChange={(event) => saveWorkerBaseUrl(event.currentTarget.value)}
           spellCheck={false}
         />
-      </section>
-
-      <section className="permissions">
-        <PermissionRow label="Microphone" granted={snapshot.hasMicrophonePermission} />
-        <PermissionRow label="Screen capture" granted={snapshot.hasScreenCapturePermission} />
       </section>
 
       <section className="model-row">
@@ -296,20 +263,13 @@ function CursorOverlay({ snapshot }: { snapshot: CompanionSnapshot }) {
     <main className="overlay-shell">
       <div className={`clicky-cursor ${snapshot.voiceState}`} style={pointStyle}>
         <div className="cursor-triangle" />
-        <div className="cursor-bubble">
-          {snapshot.currentResponseText || snapshot.pointTarget?.label || statusCopy(snapshot.voiceState)}
-        </div>
+        {(snapshot.currentResponseText || snapshot.pointTarget?.label) && (
+          <div className="cursor-bubble">
+            {snapshot.currentResponseText || snapshot.pointTarget?.label}
+          </div>
+        )}
       </div>
     </main>
-  );
-}
-
-function PermissionRow({ label, granted }: { label: string; granted: boolean }) {
-  return (
-    <div className="permission-row">
-      <span>{label}</span>
-      <strong>{granted ? "Granted" : "Needed"}</strong>
-    </div>
   );
 }
 

@@ -11,6 +11,7 @@ pub fn build_tray(app_handle: &AppHandle) -> Result<(), Box<dyn std::error::Erro
     let mut tray_builder = TrayIconBuilder::with_id("clicky-tray")
         .tooltip("Clicky")
         .menu(&tray_menu)
+        .show_menu_on_left_click(false)
         .on_menu_event(|app_handle, event| match event.id.as_ref() {
             "show_panel" => {
                 let _ = panel_window::toggle_panel_window(app_handle);

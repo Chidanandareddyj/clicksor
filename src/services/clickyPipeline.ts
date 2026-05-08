@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export type VoiceState = "idle" | "listening" | "processing" | "responding";
 
@@ -58,7 +59,6 @@ type DeepgramMessage = {
 };
 
 let activeSession: RecordingSession | null = null;
-let ttsAudioElement: HTMLAudioElement | null = null;
 
 export async function startClickyInteraction(
   workerBaseUrl: string,
@@ -74,7 +74,16 @@ export async function startClickyInteraction(
   callbacks.setPointTarget(null);
   callbacks.setVoiceState("listening");
 
-  activeSession = await RecordingSession.start(workerBaseUrl, callbacks);
+  await invoke("stop_tts_audio").catch(() => undefined);
+
+  try {
+    activeSession = await RecordingSession.start(workerBaseUrl, callbacks);
+  } catch (error) {
+    activeSession = null;
+    callbacks.setVoiceState("idle");
+    callbacks.setError(`Failed to start listening: ${formatError(error)}`);
+    throw error;
+  }
 }
 
 export async function stopClickyInteraction(
@@ -86,11 +95,21 @@ export async function stopClickyInteraction(
   activeSession = null;
 
   if (!session) {
+    callbacks.setVoiceState("idle");
     return;
   }
 
   callbacks.setVoiceState("processing");
-  const transcript = await session.stop();
+
+  let transcript = "";
+  try {
+    transcript = await session.stop();
+  } catch (error) {
+    callbacks.setError(`Failed to finalize transcription: ${formatError(error)}`);
+    callbacks.setVoiceState("idle");
+    return;
+  }
+
   callbacks.setTranscript(transcript);
 
   if (!transcript.trim()) {
@@ -98,45 +117,53 @@ export async function stopClickyInteraction(
     return;
   }
 
-  const screenCaptures = await invoke<ScreenCapture[]>("capture_all_screens");
-  const responseText = await askOpenRouter(workerBaseUrl, selectedModel, transcript, screenCaptures, callbacks);
-  const pointResult = parsePointTag(responseText);
-  const mappedPointTarget = pointResult.pointTarget
-    ? mapScreenshotPointToGlobalPoint(pointResult.pointTarget, screenCaptures)
-    : null;
-  callbacks.setResponseText(pointResult.spokenText);
-  callbacks.setPointTarget(mappedPointTarget);
+  try {
+    const screenCaptures = await invoke<ScreenCapture[]>("capture_all_screens");
+    const responseText = await askOpenRouter(
+      workerBaseUrl,
+      selectedModel,
+      transcript,
+      screenCaptures,
+      callbacks,
+    );
+    const pointResult = parsePointTag(responseText);
+    const mappedPointTarget = pointResult.pointTarget
+      ? mapScreenshotPointToGlobalPoint(pointResult.pointTarget, screenCaptures)
+      : null;
 
-  if (pointResult.spokenText.trim()) {
-    callbacks.setVoiceState("responding");
-    await speakWithDeepgram(workerBaseUrl, pointResult.spokenText);
+    callbacks.setResponseText(pointResult.spokenText);
+    callbacks.setPointTarget(mappedPointTarget);
+
+    if (pointResult.spokenText.trim()) {
+      callbacks.setVoiceState("responding");
+      await speakWithDeepgram(workerBaseUrl, pointResult.spokenText);
+    }
+  } catch (error) {
+    callbacks.setError(`Pipeline failed: ${formatError(error)}`);
+  } finally {
+    callbacks.setVoiceState("idle");
   }
-
-  callbacks.setVoiceState("idle");
 }
 
-export function stopCurrentAudio() {
-  if (ttsAudioElement) {
-    ttsAudioElement.pause();
-    ttsAudioElement.src = "";
-    ttsAudioElement = null;
-  }
+export async function stopCurrentAudio() {
+  await invoke("stop_tts_audio").catch(() => undefined);
 }
 
 class RecordingSession {
   private constructor(
-    private readonly audioContext: AudioContext,
-    private readonly mediaStream: MediaStream,
-    private readonly processor: ScriptProcessorNode,
-    private readonly source: MediaStreamAudioSourceNode,
     private readonly websocket: WebSocket,
     private readonly callbacks: PipelineCallbacks,
+    private readonly unlistenChunkPromise: Promise<UnlistenFn>,
+    private readonly unlistenPowerPromise: Promise<UnlistenFn>,
   ) {}
 
   private finalizedTranscriptParts: string[] = [];
   private latestInterimTranscript = "";
 
-  static async start(workerBaseUrl: string, callbacks: PipelineCallbacks): Promise<RecordingSession> {
+  static async start(
+    workerBaseUrl: string,
+    callbacks: PipelineCallbacks,
+  ): Promise<RecordingSession> {
     const temporaryToken = await fetchDeepgramToken(workerBaseUrl);
     const websocket = new WebSocket(
       `wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=1&interim_results=true&smart_format=true`,
@@ -146,65 +173,65 @@ class RecordingSession {
 
     await waitForWebsocketOpen(websocket);
 
-    const mediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        channelCount: 1,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
+    const unlistenChunkPromise = listen<string>("audio://chunk", (event) => {
+      if (websocket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+      const pcmBytes = decodeBase64ToBytes(event.payload);
+      websocket.send(pcmBytes);
     });
 
-    const audioContext = new AudioContext();
-    const source = audioContext.createMediaStreamSource(mediaStream);
-    const processor = audioContext.createScriptProcessor(4096, 1, 1);
+    const unlistenPowerPromise = listen<number>("audio://power", (event) => {
+      callbacks.setAudioPowerLevel(event.payload);
+    });
+
     const session = new RecordingSession(
-      audioContext,
-      mediaStream,
-      processor,
-      source,
       websocket,
       callbacks,
+      unlistenChunkPromise,
+      unlistenPowerPromise,
     );
 
     websocket.onmessage = (event) => session.handleDeepgramMessage(event);
     websocket.onerror = () => callbacks.setError("Deepgram websocket error");
 
-    processor.onaudioprocess = (event) => {
-      const inputSamples = event.inputBuffer.getChannelData(0);
-      callbacks.setAudioPowerLevel(calculateAudioPowerLevel(inputSamples));
-
-      if (websocket.readyState === WebSocket.OPEN) {
-        websocket.send(convertFloat32ToPcm16(inputSamples, audioContext.sampleRate, 16000));
-      }
-    };
-
-    source.connect(processor);
-    processor.connect(audioContext.destination);
+    try {
+      await invoke("start_mic_capture");
+    } catch (error) {
+      websocket.close();
+      throw error;
+    }
 
     return session;
   }
 
   async stop(): Promise<string> {
-    this.processor.disconnect();
-    this.source.disconnect();
-    this.mediaStream.getTracks().forEach((track) => track.stop());
+    await invoke("stop_mic_capture").catch(() => undefined);
     this.callbacks.setAudioPowerLevel(0);
 
     if (this.websocket.readyState === WebSocket.OPEN) {
-      this.websocket.send(JSON.stringify({ type: "CloseStream" }));
+      try {
+        this.websocket.send(JSON.stringify({ type: "CloseStream" }));
+      } catch {
+        // ignored
+      }
     }
 
     await sleep(500);
-    this.websocket.close();
-    await this.audioContext.close();
 
-    const transcript = [...this.finalizedTranscriptParts, this.latestInterimTranscript]
+    try {
+      this.websocket.close();
+    } catch {
+      // ignored
+    }
+
+    (await this.unlistenChunkPromise)();
+    (await this.unlistenPowerPromise)();
+
+    return [...this.finalizedTranscriptParts, this.latestInterimTranscript]
       .join(" ")
       .replace(/\s+/g, " ")
       .trim();
-
-    return transcript;
   }
 
   private handleDeepgramMessage(event: MessageEvent) {
@@ -212,9 +239,14 @@ class RecordingSession {
       return;
     }
 
-    const message = JSON.parse(event.data) as DeepgramMessage;
-    const transcript = message.channel?.alternatives?.[0]?.transcript?.trim();
+    let message: DeepgramMessage;
+    try {
+      message = JSON.parse(event.data) as DeepgramMessage;
+    } catch {
+      return;
+    }
 
+    const transcript = message.channel?.alternatives?.[0]?.transcript?.trim();
     if (!transcript) {
       return;
     }
@@ -267,17 +299,11 @@ async function askOpenRouter(
       model: selectedModel,
       stream: true,
       messages: [
-        {
-          role: "system",
-          content: clickySystemPrompt,
-        },
+        { role: "system", content: clickySystemPrompt },
         {
           role: "user",
           content: [
-            {
-              type: "text",
-              text: buildUserPrompt(transcript, screenCaptures),
-            },
+            { type: "text", text: buildUserPrompt(transcript, screenCaptures) },
             ...screenCaptures.map((capture) => ({
               type: "image_url",
               image_url: {
@@ -316,7 +342,7 @@ async function askOpenRouter(
       }
 
       fullResponseText += chunk;
-      callbacks.setResponseText(fullResponseText);
+      callbacks.setResponseText(stripPointTagSuffix(fullResponseText));
     }
   }
 
@@ -324,7 +350,7 @@ async function askOpenRouter(
 }
 
 async function speakWithDeepgram(workerBaseUrl: string, text: string) {
-  stopCurrentAudio();
+  await invoke("stop_tts_audio").catch(() => undefined);
 
   const response = await fetch(`${workerBaseUrl}/tts`, {
     method: "POST",
@@ -336,22 +362,25 @@ async function speakWithDeepgram(workerBaseUrl: string, text: string) {
     throw new Error(await response.text());
   }
 
-  const audioBlob = await response.blob();
-  const audioUrl = URL.createObjectURL(audioBlob);
-  ttsAudioElement = new Audio(audioUrl);
+  const audioBuffer = await response.arrayBuffer();
+  const audioBase64 = arrayBufferToBase64(audioBuffer);
 
-  await new Promise<void>((resolve, reject) => {
-    if (!ttsAudioElement) {
-      reject(new Error("TTS player was not created"));
-      return;
-    }
+  const ttsDonePromise = waitForTtsDone();
+  await invoke("play_tts_audio", { audioBase64 });
+  await ttsDonePromise;
+}
 
-    ttsAudioElement.onended = () => {
-      URL.revokeObjectURL(audioUrl);
+async function waitForTtsDone(): Promise<void> {
+  return new Promise((resolve) => {
+    let unlisten: UnlistenFn | null = null;
+    listen<null>("tts://done", () => {
+      if (unlisten) {
+        unlisten();
+      }
       resolve();
-    };
-    ttsAudioElement.onerror = () => reject(new Error("TTS playback failed"));
-    void ttsAudioElement.play();
+    }).then((unlistenFn) => {
+      unlisten = unlistenFn;
+    });
   });
 }
 
@@ -366,11 +395,16 @@ function parseOpenRouterSseChunk(eventText: string): string | null {
       return null;
     }
 
-    const parsed = JSON.parse(dataLine) as {
-      choices?: Array<{ delta?: { content?: string } }>;
-    };
-    const content = parsed.choices?.[0]?.delta?.content;
+    let parsed: { choices?: Array<{ delta?: { content?: string } }> };
+    try {
+      parsed = JSON.parse(dataLine) as {
+        choices?: Array<{ delta?: { content?: string } }>;
+      };
+    } catch {
+      continue;
+    }
 
+    const content = parsed.choices?.[0]?.delta?.content;
     if (content) {
       return content;
     }
@@ -408,6 +442,13 @@ function parsePointTag(responseText: string): { spokenText: string; pointTarget:
   };
 }
 
+function stripPointTagSuffix(responseText: string): string {
+  return responseText
+    .replace(/\[POINT:[^\]]*\]\s*$/, "")
+    .replace(/\[POINT:[^\]]*$/, "")
+    .trim();
+}
+
 function mapScreenshotPointToGlobalPoint(
   pointTarget: PointTarget,
   screenCaptures: ScreenCapture[],
@@ -441,40 +482,33 @@ function buildUserPrompt(transcript: string, screenCaptures: ScreenCapture[]) {
   const screenLabels = screenCaptures
     .map(
       (capture) =>
-        `screen${capture.screenNumber}: ${capture.screenshotWidthPixels}x${capture.screenshotHeightPixels} pixels`,
+        `screen${capture.screenNumber}: ${capture.screenshotWidthPixels}x${capture.screenshotHeightPixels} pixels${
+          capture.isCursorScreen ? " (cursor here)" : ""
+        }`,
     )
     .join("\n");
 
   return `User said: ${transcript}\n\nScreens:\n${screenLabels}`;
 }
 
-function convertFloat32ToPcm16(
-  inputSamples: Float32Array,
-  sourceSampleRate: number,
-  targetSampleRate: number,
-): ArrayBuffer {
-  const sampleRateRatio = sourceSampleRate / targetSampleRate;
-  const outputLength = Math.floor(inputSamples.length / sampleRateRatio);
-  const outputBuffer = new ArrayBuffer(outputLength * 2);
-  const outputView = new DataView(outputBuffer);
-
-  for (let outputIndex = 0; outputIndex < outputLength; outputIndex += 1) {
-    const inputIndex = Math.floor(outputIndex * sampleRateRatio);
-    const sample = Math.max(-1, Math.min(1, inputSamples[inputIndex]));
-    outputView.setInt16(outputIndex * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+function decodeBase64ToBytes(base64String: string): Uint8Array {
+  const binaryString = atob(base64String);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let index = 0; index < binaryString.length; index += 1) {
+    bytes[index] = binaryString.charCodeAt(index);
   }
-
-  return outputBuffer;
+  return bytes;
 }
 
-function calculateAudioPowerLevel(inputSamples: Float32Array) {
-  let sumOfSquares = 0;
-
-  for (const sample of inputSamples) {
-    sumOfSquares += sample * sample;
+function arrayBufferToBase64(arrayBuffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(arrayBuffer);
+  const chunkSize = 0x8000;
+  let binaryString = "";
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    const chunk = bytes.subarray(offset, offset + chunkSize);
+    binaryString += String.fromCharCode(...chunk);
   }
-
-  return Math.min(1, Math.sqrt(sumOfSquares / inputSamples.length) * 8);
+  return btoa(binaryString);
 }
 
 function waitForWebsocketOpen(websocket: WebSocket): Promise<void> {
@@ -488,12 +522,19 @@ function sleep(durationMilliseconds: number) {
   return new Promise((resolve) => window.setTimeout(resolve, durationMilliseconds));
 }
 
+function formatError(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  return String(error);
+}
+
 const clickySystemPrompt = `
 you are clicky, a small blue cursor buddy living on the user's windows desktop.
 answer the user's spoken request using the screenshots as visual context.
-be concise, useful, and conversational.
+be concise, useful, and conversational. keep replies under three sentences when possible.
 
-if you refer to a visible UI element that clicky should point at, append exactly one tag at the end:
+if you refer to a visible UI element that clicky should point at, append exactly one tag at the very end:
 [POINT:x,y:label:screenN]
 
 if there is nothing useful to point at, append:
