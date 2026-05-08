@@ -1,0 +1,7 @@
+name = "clicky-proxy"
+main = "src/index.ts"
+compatibility_date = "2026-05-08"
+
+[vars]
+OPENROUTER_DEFAULT_MODEL = "openai/gpt-4o"
+DEEPGRAM_TTS_MODEL = "aura-2-thalia-en"

@@ -1,0 +1,16 @@
+{
+  "name": "clicky-worker",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260508.0",
+    "wrangler": "^4.0.0",
+    "typescript": "^5.8.3"
+  }
+}
